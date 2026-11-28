@@ -38,7 +38,7 @@
     "cot_full_prob": 0.5,
     "max_seq_len": 3072,
     "precision": "bf16",
-    "gradient_checkpointing": true,
+    "gradient_checkpointing": false,
     "seed": 42,
     "log_every": 10
   }

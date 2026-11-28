@@ -35,6 +35,7 @@
     "--shift": 1.0,
     "--num-inference-steps": 50,
     "--precision": "bf16",
+    "--no-gradient-checkpointing": true,
     "--offload-encoder": true,
     "--seed": 42
   }
