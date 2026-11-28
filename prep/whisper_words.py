@@ -14,10 +14,13 @@ Output: work/whisper/<id>.json   [{"text", "start", "end"}, ...]
 from __future__ import annotations
 
 import argparse
+import gc
 import json
+import os
 import sys
 from pathlib import Path
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 sys.modules.setdefault("torchcodec", None)  # transformers must not decode audio itself
 
 import torch
@@ -44,8 +47,8 @@ def main():
         sys.exit("whisper_words.py needs a CUDA GPU (it runs Whisper large).")
 
     vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
-    batch_size = args.batch_size if args.batch_size is not None else (8 if vram_gb >= 32 else 2)
-    print(f"Whisper {args.model} | VRAM={vram_gb:.1f} GB | batch_size={batch_size}", flush=True)
+    batch_size = args.batch_size if args.batch_size is not None else (4 if vram_gb >= 32 else 1)
+    print(f"Whisper {args.model} | VRAM={vram_gb:.1f} GB | batch_size={batch_size} | num_beams=1", flush=True)
 
     from transformers import pipeline
     pipe = pipeline("automatic-speech-recognition", model=args.model,
@@ -63,7 +66,7 @@ def main():
         with torch.inference_mode():
             out = pipe({"raw": wav, "sampling_rate": 16000}, chunk_length_s=30,
                        batch_size=batch_size, return_timestamps="word",
-                       generate_kwargs={"language": "en", "task": "transcribe"})
+                       generate_kwargs={"language": "en", "task": "transcribe", "num_beams": 1})
         words = []
         for c in out["chunks"]:
             s, e = c["timestamp"]
@@ -74,6 +77,7 @@ def main():
         dst.write_text(json.dumps(words, indent=0))
         print(f"{song['id']}: {len(words)} words", flush=True)
         del out
+        gc.collect()
         torch.cuda.empty_cache()
 
 
