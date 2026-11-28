@@ -88,7 +88,7 @@ def main():
     cfg = json.loads(args.config.read_text())
     ace = args.ace_dir.resolve()
     ckpt_dir = (args.checkpoint_dir or ace / "checkpoints").resolve()
-    base = ["uv", "run", "python", "train.py", "--yes", "fixed",
+    base = ["uv", "run", "python", "-m", "acestep.training_v2.cli.train_fixed", "--yes",
             "--checkpoint-dir", str(ckpt_dir), "--model-variant", cfg["model_variant"]]
     save_every = cfg["save_every"]
     for st in cfg["stages"]:
