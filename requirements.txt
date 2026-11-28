@@ -1,0 +1,9 @@
+# Data prep (prep/). Colab has all of these preinstalled.
+# ACE-Step itself has its own environment (uv sync in its repo, plus lycoris-lora).
+torch>=2.1
+torchaudio>=2.1         # tested with 2.11; needs functional.forced_align and pipelines.MMS_FA
+transformers>=4.40      # Whisper large-v3 word timestamps (prep/whisper_words.py, GPU)
+librosa>=0.10           # prep/intensity.py
+numpy>=1.24
+soundfile>=0.12         # libsndfile >= 1.1 for mp3 decoding
+certifi                 # only for the macOS SSL workaround

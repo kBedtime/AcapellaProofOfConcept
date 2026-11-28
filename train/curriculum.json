@@ -1,0 +1,40 @@
+{
+  "_doc": "Length curriculum for ACE-Step 1.5 Side-Step (train.py fixed). Stages run in order; each resumes from the previous stage's last checkpoint, so epochs are counted per stage here and converted to Side-Step's running total by run_curriculum.py. A stage's weight is its number of passes: --resume-from restores the optimizer (including its learning rate), so the LR stays constant across stages. Every stage's epochs must be a multiple of save_every, so each stage ends on a saved checkpoint.",
+
+  "model_variant": "base",
+  "save_every": 5,
+
+  "stages": [
+    {"name": "s1_T1", "tier": "T1_5-10s",  "epochs": 5},
+    {"name": "s2_T2", "tier": "T2_10-20s", "epochs": 10},
+    {"name": "s3_T3", "tier": "T3_20-35s", "epochs": 20},
+    {"name": "s4_T4", "tier": "T4_30-60s", "epochs": 50},
+    {"name": "s5_T5", "tier": "T5_full",   "epochs": 30}
+  ],
+
+  "train_args": {
+    "--adapter-type": "lokr",
+    "--lokr-weight-decompose": true,
+    "--lokr-linear-dim": 64,
+    "--lokr-linear-alpha": 128,
+    "--target-modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ],
+    "--lr": 1e-4,
+    "--batch-size": 1,
+    "--gradient-accumulation": 4,
+    "--scheduler-type": "constant_with_warmup",
+    "--warmup-steps": 100,
+    "--cfg-ratio": 0.15,
+    "--shift": 1.0,
+    "--num-inference-steps": 50,
+    "--precision": "bf16",
+    "--seed": 42
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "_doc": "Length curriculum for fine-tuning ACE-Step 1.5's 5Hz LM (Qwen3 causal LM) with PEFT LoRA+DoRA. Far fewer epochs than the DiT curriculum because autoregressive next-token prediction on deterministic discrete audio codes memorizes 41 songs much faster than flow-matching diffusion. Every stage's adapter is copied to <output>/stages/<stage>/ for A/B listening. embed_tokens and lm_head stay frozen so the 64k FSQ audio-code vocabulary remains intact.",
+
+  "lm_model": "acestep-5Hz-lm-1.7B",
+
+  "stages": [
+    {"name": "s1_T1", "tier": "T1_5-10s",  "epochs": 1},
+    {"name": "s2_T2", "tier": "T2_10-20s", "epochs": 2},
+    {"name": "s3_T3", "tier": "T3_20-35s", "epochs": 3},
+    {"name": "s4_T4", "tier": "T4_30-60s", "epochs": 5},
+    {"name": "s5_T5", "tier": "T5_full",   "epochs": 5}
+  ],
+
+  "lora": {
+    "r": 32,
+    "lora_alpha": 64,
+    "lora_dropout": 0.05,
+    "use_dora": true,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ]
+  },
+
+  "train": {
+    "lr": 1e-4,
+    "weight_decay": 0.01,
+    "warmup_ratio": 0.05,
+    "min_lr_ratio": 0.1,
+    "grad_accum": 8,
+    "max_grad_norm": 1.0,
+    "cfg_dropout": 0.15,
+    "cot_full_prob": 0.5,
+    "max_seq_len": 3072,
+    "precision": "bf16",
+    "gradient_checkpointing": true,
+    "seed": 42,
+    "log_every": 10
+  }
+}

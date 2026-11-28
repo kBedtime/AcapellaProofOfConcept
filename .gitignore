@@ -1,0 +1,16 @@
+# Copyrighted source material and everything derived from it: never commit
+dataset/
+dataset/*.mp3
+dataset/*.wav
+dataset/*.flac
+dataset/*.txt
+dataset/mapping.csv
+data/
+work/
+README.md
+
+# Python / OS
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

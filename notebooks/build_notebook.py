@@ -1,0 +1,372 @@
+"""Builds notebooks/acapella_a100.ipynb from the cell list below."""
+import json
+import sys
+from pathlib import Path
+
+cells = []
+
+
+def md(s):
+    cells.append({"cell_type": "markdown", "metadata": {}, "source": s.strip("\n").splitlines(keepends=True)})
+
+
+def code(s):
+    cells.append({"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
+                  "source": s.strip("\n").splitlines(keepends=True)})
+
+
+md("""
+# Acapella DiT + 5Hz LM adapters: full pipeline on an A100
+
+Runs everything that's too heavy for the Mac: Whisper-anchored alignment, aggressiveness scoring, splitting into length tiers, ACE-Step 1.5 setup, curriculum training of **both** the DiT adapter (LoKr + DoRA on attention + MLP/FFN for vocal timbre & clean studio fidelity) and the **5Hz LM adapter** (LoRA + DoRA on attention + MLP/FFN for cadence, flow, phrasing & `[Aggressive x]` dynamics), and generation.
+
+**Before you start**
+1. Upload the whole `AcapellaProofOfConcept` folder, including `dataset/`, to Google Drive as `MyDrive/AcapellaProofOfConcept`. You can skip `data/` and `work/`: they're rebuilt here.
+2. Runtime → Change runtime type → **A100 GPU**.
+3. Run the cells top to bottom. Every step is safe to re-run: finished work is cached on Drive and skipped.
+
+**Credits:** an A100 runtime uses compute units every hour it's connected, even while idle. Check the rate Colab shows for your plan. Disconnect the runtime (Runtime → Disconnect and delete runtime) whenever you're not running a cell. Rough time per step is noted in each heading.
+""")
+
+md("## 0. Settings")
+code(r'''
+DRIVE_PROJECT = "/content/drive/MyDrive/AcapellaProofOfConcept"  # this repo + dataset/ on Drive
+RUN           = "/content/drive/MyDrive/acapella_run"            # checkpoints, logs, outputs (persist)
+ACE_REPO      = "https://github.com/ace-step/ACE-Step-1.5"       # or your fork's URL
+ACE_DIR       = "/content/ACE-Step-1.5"
+WORK          = "/content/acapella"                              # fast local copy of the repo
+TENSORS       = "/content/tensors"                               # preprocessed DiT tiers (local disk)
+LM_CODES      = "/content/lm_codes"                              # extracted 5Hz audio codes (local disk)
+LM_MODEL      = "acestep-5Hz-lm-1.7B"                            # or "acestep-5Hz-lm-4B" / "acestep-5Hz-lm-0.6B"
+
+import os
+os.environ.update(DRIVE_PROJECT=DRIVE_PROJECT, RUN=RUN, ACE_REPO=ACE_REPO, ACE_DIR=ACE_DIR,
+                  WORK=WORK, TENSORS=TENSORS, LM_CODES=LM_CODES, LM_MODEL=LM_MODEL)
+''')
+
+md("## 1. GPU and Drive (1 min)")
+code(r'''
+!nvidia-smi --query-gpu=name,memory.total --format=csv
+import subprocess
+gpu = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True).stdout
+assert "A100" in gpu, f"expected an A100 runtime, got: {gpu!r}"
+from google.colab import drive
+drive.mount("/content/drive")
+''')
+code(r'''
+%%bash
+set -e
+test -d "$DRIVE_PROJECT/dataset" || { echo "dataset/ not found in $DRIVE_PROJECT"; exit 1; }
+mkdir -p "$WORK" "$RUN/cache" "$LM_CODES"
+rsync -a --delete --exclude data --exclude work --exclude .venv "$DRIVE_PROJECT/" "$WORK/"
+# restore cached prep results (Whisper words, alignments, emissions, 5Hz LM codes) from earlier sessions
+mkdir -p "$WORK/work"
+for d in whisper align emissions; do
+  [ -d "$RUN/cache/$d" ] && rsync -a "$RUN/cache/$d/" "$WORK/work/$d/"
+done
+[ -d "$RUN/cache/lm_codes" ] && rsync -a "$RUN/cache/lm_codes/" "$LM_CODES/"
+ls "$WORK"; echo "songs: $(ls $WORK/dataset/*__*.* | wc -l)"
+''')
+
+md("""
+## 2. Prep: align, score, split (about 20–30 min the first time)
+
+Uses Colab's own Python (torch, torchaudio, transformers, librosa are preinstalled).
+""")
+code(r'''
+import torch, torchaudio, transformers, librosa, soundfile
+import torchaudio.functional as F
+print("torch", torch.__version__, "| torchaudio", torchaudio.__version__, "| transformers", transformers.__version__)
+assert hasattr(F, "forced_align") and hasattr(torchaudio.pipelines, "MMS_FA"), (
+    "this torchaudio has no forced_align/MMS_FA; install one that does, e.g. "
+    "!pip install 'torchaudio==2.8.*' 'torch==2.8.*' and restart the runtime")
+''')
+
+md("**2a. Whisper words** (GPU, ~10–15 min for 72 min of audio, cached afterwards)")
+code(r'''
+%%bash
+cd "$WORK" && python prep/whisper_words.py && rsync -a work/whisper/ "$RUN/cache/whisper/"
+''')
+
+md("""
+**2b. Align.** Whisper anchors plus MMS fine timing, about 3 min.
+
+Every row should say `whisper+mms`. Check the songs listed at the end. Healthy values: `voiced_in_lines` and `lines_cover_voice` around 0.85 or higher, `silent_lines` 0–2, and `drift` (MMS vs. Whisper on anchor words) under about 0.3 s.
+""")
+code(r'''
+%%bash
+set -e
+cd "$WORK" && python prep/align.py --force
+rsync -a work/align/ "$RUN/cache/align/" && rsync -a work/emissions/ "$RUN/cache/emissions/"
+''')
+code(r'''
+import json, glob
+rows = [json.load(open(p)) for p in sorted(glob.glob(f"{WORK}/work/align/*.json"))]
+bad = [(r["id"], r["alignment"]) for r in rows
+       if r["alignment"]["mode"] != "whisper+mms" or r["alignment"]["lines_cover_voice"] < 0.85
+       or r["alignment"]["voiced_in_lines"] < 0.8 or r["alignment"]["silent_lines"] > 2]
+print(f"{len(rows)} songs aligned, {len(bad)} to check:")
+for sid, a in bad:
+    print(sid, {k: a[k] for k in ("mode", "anchors", "words_heard_by_whisper", "anchor_drift_median_s",
+                                   "voiced_in_lines", "lines_cover_voice", "silent_lines")})
+''')
+
+md("**2c. Aggressiveness scores** per line, about 1 min. `intensity_review.csv` on Drive lists every line with its time range, so you can spot-check by ear.")
+code(r'''
+%%bash
+cd "$WORK" && python prep/intensity.py && cp work/intensity.json work/intensity_review.csv "$RUN/"
+''')
+
+md("**2d. Split into the five tiers and validate**, about 2 min. Must end with `OK`.")
+code(r'''
+%%bash
+cd "$WORK" && python prep/split.py && python prep/validate.py && cp data/tiers/clips.csv "$RUN/clips.csv"
+''')
+code(r'''
+print(open(f"{WORK}/data/tiers/T4_30-60s/" + sorted(p for p in os.listdir(f"{WORK}/data/tiers/T4_30-60s") if p.endswith(".lyrics.txt"))[3]).read())
+''')
+
+md("## 3. ACE-Step 1.5 setup (about 10–15 min, every new runtime)")
+code(r'''
+%%bash
+set -e
+[ -d "$ACE_DIR" ] || git clone "$ACE_REPO" "$ACE_DIR"
+pip -q install uv
+cd "$ACE_DIR" && uv sync
+uv pip install lycoris-lora   # LoKr training and loading need it
+uv run python -c "import lycoris, peft, torch; print('lycoris+peft ok, cuda', torch.cuda.is_available())"
+''')
+code(r'''
+%%bash
+set -e
+cd "$ACE_DIR"
+uv run acestep-download                          # main bundle: turbo DiT, VAE, text encoder, 1.7B LM
+uv run acestep-download --model acestep-v15-base # the DiT we train on
+[ -d "checkpoints/$LM_MODEL" ] || uv run acestep-download --model "$LM_MODEL"
+ls checkpoints
+''')
+
+md("""
+## 4. Baseline: the base model with no adapters (about 5 min)
+
+First check that generation works, then listen, so you have something to compare against later.
+""")
+code(r'''
+LYRICS_TEST = """[Verse]
+I ain't pissed, just a nigga sneak dissed me
+Make this pussy nigga fuckin' history
+Get murked, Martin Luther with a Ruger
+That'll blow right through you, motherfucker, real shit
+"""
+open(f"{WORK}/test_lyrics.txt", "w").write(LYRICS_TEST)
+
+from IPython.display import Audio, display
+import csv
+def listen(folder, limit=12):
+    rows = list(csv.DictReader(open(f"{folder}/manifest.csv")))
+    for r in rows[:limit]:
+        print(r["file"]); display(Audio(f"{folder}/{r['file']}"))
+''')
+code(r'''
+%%bash
+cd "$ACE_DIR" && uv run python "$WORK/infer/generate.py" --lyrics "$WORK/test_lyrics.txt" \
+  --duration 30 --seeds 11 --out "$RUN/gen/baseline_smoke"
+''')
+code(r'''listen(f"{RUN}/gen/baseline_smoke")''')
+
+md("Optional, about 25 min: a sampler sweep on the base model (24 settings, 1 seed). The best setting here is a starting point for the adapter.")
+code(r'''
+%%bash
+cd "$ACE_DIR" && uv run python "$WORK/infer/generate.py" --lyrics "$WORK/test_lyrics.txt" \
+  --duration 30 --seeds 11 --sweep --out "$RUN/gen/baseline_sweep"
+''')
+
+md("""
+## 5. DiT Training (vocal timbre & clean fidelity)
+
+**5a. DiT smoke test** (about 10 min): stage 1 for one epoch, into `RUN/smoke`. It confirms that:
+- Side-Step accepts the short clips (5–10 s);
+- checkpoints are named `checkpoints/epoch_N...`, which the runner relies on to resume;
+- the float WAV clips load.
+
+Read the log for errors, the loss and the time per epoch. Use that time to estimate the full run before starting it.
+""")
+code(r'''
+%%bash
+cd "$WORK" && python train/run_curriculum.py --ace-dir "$ACE_DIR" --tiers data/tiers --tensors "$TENSORS" --output "$RUN" --smoke
+ls -R "$RUN/smoke/checkpoints" | head -20
+''')
+
+md("""
+**5b. Full DiT curriculum.** Five stages (T1 5 epochs, T2 10, T3 20, T4 50, T5 30; edit `train/curriculum.json`). Each stage resumes from the last checkpoint, and each stage's adapter is copied to `RUN/stages/<stage>`.
+
+If the runtime disconnects, re-run sections 1, 2d and 3 and then this cell. It skips finished stages and resumes the current one. Expect several hours; use the smoke test's epoch time to estimate. Keep the browser tab open, or Colab may disconnect an idle-looking session.
+""")
+code(r'''
+%%bash
+cd "$WORK" && python train/run_curriculum.py --ace-dir "$ACE_DIR" --tiers data/tiers --tensors "$TENSORS" --output "$RUN"
+''')
+code(r'''
+%load_ext tensorboard
+%tensorboard --logdir {RUN}/runs
+''')
+
+md("""
+## 6. 5Hz LM Training (cadence, flow, phrasing & `[Aggressive x]`)
+
+Trains a PEFT LoRA + DoRA adapter on ACE-Step's 5Hz semantic LM (`LM_MODEL`, default `acestep-5Hz-lm-1.7B`) using the exact same five length tiers. Loss is computed only on the `<|audio_code_N|>` tokens and EOS (with 15% CFG dropout matching ACE-Step's `"NO USER INPUT"` format), while `embed_tokens` and `lm_head` stay frozen.
+
+**6a. Extract 5Hz audio codes** (~1–2 min on A100; reuses DiT preprocessed `.pt` latents when present, cached on Drive in `RUN/cache/lm_codes/`).
+""")
+code(r'''
+%%bash
+set -e
+cd "$ACE_DIR" && uv run python "$WORK/train/extract_codes.py" \
+  --tiers "$WORK/data/tiers" --tensors "$TENSORS" --out "$LM_CODES"
+rsync -a "$LM_CODES/" "$RUN/cache/lm_codes/"
+''')
+
+md("""
+**6b. LM smoke test** (~3 min): 1 epoch of stage 1 (`T1_5-10s`) into `RUN/lm/smoke`.
+Confirms tokenizer load (~60–90 s once), peak VRAM, loss/perplexity/accuracy, epoch speed, and checkpoint saving.
+""")
+code(r'''
+%%bash
+cd "$ACE_DIR" && uv run python "$WORK/train/train_lm.py" \
+  --lm-model "$LM_MODEL" --codes-dir "$LM_CODES" --output "$RUN/lm" --smoke
+ls -R "$RUN/lm/smoke/checkpoints" | head -20
+''')
+
+md("""
+**6c. Full LM curriculum** (~15–30 min on A100 for 1.7B). Five stages (T1 1 epoch, T2 2, T3 3, T4 5, T5 5; edit `train/lm_curriculum.json`).
+Fewer epochs than the DiT because autoregressive next-code prediction memorizes 41 songs much faster than diffusion. Each stage's adapter is copied to `RUN/lm/stages/<stage>/`, and the latest to `RUN/lm/final/`. Resumes automatically after a disconnect (re-run sections 1 and 3, then this cell).
+""")
+code(r'''
+%%bash
+cd "$ACE_DIR" && uv run python "$WORK/train/train_lm.py" \
+  --lm-model "$LM_MODEL" --codes-dir "$LM_CODES" --output "$RUN/lm"
+''')
+code(r'''
+%tensorboard --logdir {RUN}/lm/runs
+''')
+
+md("""
+## 7. Listen: compare DiT stages and LM stages
+
+**7a. DiT stages (DiT-only, LM off)** — pick the DiT stage before outputs start copying training songs.
+""")
+code(r'''
+%%bash
+cd "$ACE_DIR"
+for st in $(ls "$RUN/stages"); do
+  uv run python "$WORK/infer/generate.py" --adapter "$RUN/stages/$st" --lyrics "$WORK/test_lyrics.txt" \
+    --duration 30 --seeds 11 22 --out "$RUN/gen/dit_stage_$st"
+done
+''')
+code(r'''
+for st in sorted(os.listdir(f"{RUN}/stages")):
+    print("===== DiT", st); listen(f"{RUN}/gen/dit_stage_{st}", limit=2)
+''')
+
+md("""
+**7b. LM stages (best DiT + stock LM vs each trained LM stage)** — compare how flow, cadence and delivery evolve across LM stages, and pick the best LM checkpoint before memorization.
+""")
+code(r'''
+BEST_DIT = f"{RUN}/final"   # or e.g. f"{RUN}/stages/s4_T4"
+os.environ["BEST_DIT"] = BEST_DIT
+''')
+code(r'''
+%%bash
+set -e
+cd "$ACE_DIR"
+# Stock 5Hz LM + trained DiT (reference)
+uv run python "$WORK/infer/generate.py" --adapter "$BEST_DIT" --thinking --lm-model "$LM_MODEL" \
+  --lyrics "$WORK/test_lyrics.txt" --duration 30 --seeds 11 22 --out "$RUN/gen/lm_stage_stock"
+# Each trained LM stage + trained DiT
+for st in $(ls "$RUN/lm/stages"); do
+  uv run python "$WORK/infer/generate.py" --adapter "$BEST_DIT" --lm-model "$LM_MODEL" \
+    --lm-adapter "$RUN/lm/stages/$st" --lyrics "$WORK/test_lyrics.txt" \
+    --duration 30 --seeds 11 22 --out "$RUN/gen/lm_stage_$st"
+done
+''')
+code(r'''
+print("===== Stock LM + DiT"); listen(f"{RUN}/gen/lm_stage_stock", limit=2)
+for st in sorted(os.listdir(f"{RUN}/lm/stages")):
+    print("===== LM", st, "+ DiT"); listen(f"{RUN}/gen/lm_stage_{st}", limit=2)
+''')
+
+md("""
+## 8. Does `[Aggressive x]` register?
+
+The same lines are generated at four values with both the trained DiT and trained LM adapters, then measured with the same meter used for the training labels. An overall Spearman close to +1 means the tag works. Close to 0 means it doesn't, yet. (Remove `--lm-adapter` to test DiT-only.)
+""")
+code(r'''
+%%bash
+cd "$ACE_DIR" && uv run python "$WORK/infer/generate.py" \
+  --adapter "$RUN/final" --lm-model "$LM_MODEL" --lm-adapter "$RUN/lm/final" \
+  --lyrics "$WORK/test_lyrics.txt" --duration 30 --seeds 11 22 33 \
+  --aggr -0.8 -0.3 0.3 0.8 --out "$RUN/gen/aggr_check"
+cd "$WORK" && python prep/intensity.py --score "$RUN/gen/aggr_check"
+''')
+
+md("""
+## 9. Generate your own
+
+Lyrics use the same format as the dataset:
+- `[Section]` headers on their own line;
+- `(adlibs)` in parentheses;
+- `*snort*`, `*cough*`, `*laugh*` for sounds;
+- optionally `[Aggressive x]` (−1 to 1) at the start of a line. Lines without it let the model decide.
+
+Keep "clean studio recording" in the caption: ACE-Step has no DiT negative prompt, so this is what steers away from separation artifacts. Dial `LM_SCALE` down (e.g. `0.7`) if the LM sticks too closely to training flows, or set `LM_ADAPTER = ""` to test DiT-only (`THINKING = False`) or stock LM (`THINKING = True`).
+""")
+code(r'''
+MY_LYRICS = """[Verse]
+[Aggressive 0.6] Write your first line here
+Second line, no tag: model decides (yeah)
+[Aggressive -0.4] A calmer line *laugh*
+"""
+DIT_ADAPTER  = f"{RUN}/final"      # or f"{RUN}/stages/s4_T4", or a checkpoints/epoch_* folder
+DIT_SCALE    = 1.0
+LM_ADAPTER   = f"{RUN}/lm/final"   # or f"{RUN}/lm/stages/s4_T4", or "" for none
+LM_SCALE     = 1.0
+THINKING     = True                # True uses the 5Hz LM planner; False is DiT-only
+LM_CFG_SCALE = 2.0
+LM_TEMP      = 0.85
+DURATION     = 40
+
+open(f"{WORK}/my_lyrics.txt", "w").write(MY_LYRICS)
+os.environ.update(
+    DIT_ADAPTER=DIT_ADAPTER, DIT_SCALE=str(DIT_SCALE),
+    LM_ADAPTER=LM_ADAPTER, LM_SCALE=str(LM_SCALE),
+    THINKING="1" if THINKING else "0",
+    LM_CFG_SCALE=str(LM_CFG_SCALE), LM_TEMP=str(LM_TEMP),
+    DURATION=str(DURATION),
+)
+''')
+code(r'''
+%%bash
+cd "$ACE_DIR"
+EXTRA=()
+[ "$THINKING" = "1" ] && EXTRA+=(--thinking --lm-model "$LM_MODEL" --lm-cfg-scale "$LM_CFG_SCALE" --lm-temperature "$LM_TEMP")
+[ -n "$LM_ADAPTER" ]  && EXTRA+=(--lm-adapter "$LM_ADAPTER" --lm-scale "$LM_SCALE")
+uv run python "$WORK/infer/generate.py" \
+  --adapter "$DIT_ADAPTER" --scale "$DIT_SCALE" "${EXTRA[@]}" \
+  --lyrics "$WORK/my_lyrics.txt" --duration "$DURATION" --seeds 1 2 3 4 \
+  --guidance 5.0 --out "$RUN/gen/mine_$(date +%H%M%S)"
+''')
+code(r'''
+latest = sorted(d for d in os.listdir(f"{RUN}/gen") if d.startswith("mine_"))[-1]
+listen(f"{RUN}/gen/{latest}")
+''')
+
+md("When you're done: **Runtime → Disconnect and delete runtime** so it stops using credits. Everything you need is on Drive in `acapella_run/`.")
+
+nb = {"cells": cells, "metadata": {"accelerator": "GPU", "colab": {"gpuType": "A100", "provenance": []},
+                                   "kernelspec": {"display_name": "Python 3", "name": "python3"},
+                                   "language_info": {"name": "python"}},
+      "nbformat": 4, "nbformat_minor": 0}
+out = Path(sys.argv[1])
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps(nb, indent=1))
+print(f"{len(cells)} cells -> {out}")
