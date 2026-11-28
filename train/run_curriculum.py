@@ -59,13 +59,13 @@ def latest_checkpoint(output: Path) -> tuple[int, Path | None]:
     return best
 
 
-def run(cmd: list[str], cwd: Path, log: Path, dry: bool) -> None:
-    print("\n$ " + " ".join(cmd), flush=True)
+def run(cmd: list[str], cwd: Path, log: Path, dry: bool, env: dict[str, str] | None = None) -> None:
+    print(f"\n$ (cd {cwd} && " + " ".join(cmd) + ")", flush=True)
     if dry:
         return
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a") as fh:
-        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         for line in p.stdout:
             sys.stdout.write(line); fh.write(line)
         if p.wait() != 0:
@@ -88,14 +88,23 @@ def main():
     cfg = json.loads(args.config.read_text())
     ace = args.ace_dir.resolve()
     ckpt_dir = (args.checkpoint_dir or ace / "checkpoints").resolve()
-    base = ["uv", "run", "python", "-m", "acestep.training_v2.cli.train_fixed", "--yes",
+    base = ["uv", "run", "--project", str(ace), "python", "-m", "acestep.training_v2.cli.train_fixed", "--yes",
             "--checkpoint-dir", str(ckpt_dir), "--model-variant", cfg["model_variant"]]
     save_every = cfg["save_every"]
     for st in cfg["stages"]:
         assert st["epochs"] % save_every == 0, f"{st['name']}: epochs must be a multiple of save_every"
 
     stages = cfg["stages"][:1] if args.smoke else cfg["stages"]
-    output = (args.output / "smoke") if args.smoke else args.output
+    output = ((args.output / "smoke") if args.smoke else args.output).resolve()
+    tensors_root = args.tensors.resolve()
+    # ACE-Step's path_safety.safe_path() sets _SAFE_ROOT = realpath(cwd) at import time,
+    # so run from the common ancestor of ace_dir, tensors, and output (e.g. /content on Colab).
+    run_cwd = Path(os.path.commonpath([os.path.realpath(ace), os.path.realpath(tensors_root), os.path.realpath(output)]))
+    run_env = {
+        **os.environ,
+        "MPLBACKEND": "Agg",
+        "PYTHONPATH": str(ace) + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""),
+    }
     total = 0
     for st in stages:
         epochs = 1 if args.smoke else st["epochs"]
@@ -103,13 +112,13 @@ def main():
         if args.stages and st["name"] not in args.stages:
             continue
         tier_dir = (args.tiers / st["tier"]).resolve()
-        tens = (args.tensors / st["tier"]).resolve()
+        tens = (tensors_root / st["tier"]).resolve()
         log = output / "logs" / f"{st['name']}.log"
 
         # 1. preprocess once per tier
         if not (tens / ".done").exists():
             run(base + ["--preprocess", "--dataset-json", str(tier_dir / "dataset.json"),
-                        "--audio-dir", str(tier_dir), "--tensor-output", str(tens)], ace, log, args.dry_run)
+                        "--audio-dir", str(tier_dir), "--tensor-output", str(tens)], run_cwd, log, args.dry_run, run_env)
             if not args.dry_run:
                 n = len(list(tens.rglob("*.pt")))
                 if n == 0:
@@ -127,7 +136,7 @@ def main():
         cmd += flags(cfg["train_args"])
         if ck is not None:
             cmd += ["--resume-from", str(ck)]
-        run(cmd, ace, log, args.dry_run)
+        run(cmd, run_cwd, log, args.dry_run, run_env)
         if args.dry_run:
             continue
 
