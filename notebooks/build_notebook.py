@@ -16,16 +16,16 @@ def code(s):
 
 
 md("""
-# Acapella DiT + 5Hz LM adapters: full pipeline on an A100
+# Acapella DiT + 5Hz LM adapters: full pipeline on Colab GPU (L4 / A100)
 
 Runs everything that's too heavy for the Mac: Whisper-anchored alignment, aggressiveness scoring, splitting into length tiers, ACE-Step 1.5 setup, curriculum training of **both** the DiT adapter (LoKr + DoRA on attention + MLP/FFN for vocal timbre & clean studio fidelity) and the **5Hz LM adapter** (LoRA + DoRA on attention + MLP/FFN for cadence, flow, phrasing & `[Aggressive x]` dynamics), and generation.
 
 **Before you start**
-1. Open this notebook directly in Colab from GitHub (**File → Open notebook → GitHub → check "Include private repos" → `kBedtime/AcapellaProofOfConcept` → `notebooks/acapella_a100.ipynb`**).
-2. Runtime → Change runtime type → **A100 GPU**.
-3. Pack your dataset on your Mac once (`COPYFILE_DISABLE=1 tar -cf dataset.tar dataset`), then run the cells top to bottom: **Section 1a** clones the repo (using Colab Secret `GITHUB_TOKEN` or a one-time token prompt if private), and **Section 1b** lets you upload `dataset.tar` (cached on Drive so reconnects skip re-uploading).
+1. Open this notebook directly in Colab from GitHub (**File → Open notebook → GitHub → `kBedtime/AcapellaProofOfConcept` → `notebooks/acapella_a100.ipynb`**).
+2. Runtime → Change runtime type → **L4 GPU** (24 GB, bf16 — great value and always available) or **A100 GPU**.
+3. Pack your dataset on your Mac once (`COPYFILE_DISABLE=1 tar -cf dataset.tar dataset`), then run the cells top to bottom: **Section 1a** clones the repo automatically, and **Section 1b** lets you upload `dataset.tar` (cached on Drive so reconnects skip re-uploading).
 
-**Credits:** an A100 runtime uses compute units every hour it's connected, even while idle. Check the rate Colab shows for your plan. Disconnect the runtime (Runtime → Disconnect and delete runtime) whenever you're not running a cell. Rough time per step is noted in each heading.
+**Credits:** a connected GPU runtime uses compute units every hour it's connected, even while idle. Disconnect the runtime (Runtime → Disconnect and delete runtime) whenever you're not running a cell. Rough A100 times are noted in each heading (expect ~2–3× longer on an L4, at a fraction of the compute units/hr).
 """)
 
 md("## 0. Settings")
@@ -49,16 +49,21 @@ os.environ.update(PROJECT_REPO=PROJECT_REPO, DATASET_TAR=DATASET_TAR,
 md("""
 ## 1. GPU, Drive, clone repo, and upload dataset (1–2 min)
 
-**1a. Check A100, mount Drive, clone repo, and restore caches.**
-Tip: add a GitHub personal access token as a Colab Secret named `GITHUB_TOKEN` (🔑 key icon in the left sidebar) so private-repo cloning runs without prompting.
+**1a. Check GPU (L4 / A100 / H100), mount Drive, clone repo, and restore caches.**
 """)
 code(r'''
 !nvidia-smi --query-gpu=name,memory.total --format=csv
-import getpass, os, subprocess
+import getpass, os, subprocess, torch
 from pathlib import Path
 
-gpu = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True).stdout
-assert "A100" in gpu, f"expected an A100 runtime, got: {gpu!r}"
+assert torch.cuda.is_available(), "No CUDA GPU detected — switch Runtime to L4 or A100 GPU."
+gpu_name = torch.cuda.get_device_name(0)
+vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+bf16_ok = torch.cuda.is_bf16_supported()
+print(f"GPU: {gpu_name} | VRAM: {vram_gb:.1f} GB | bf16: {bf16_ok}")
+assert vram_gb >= 15.0, f"Need at least ~16 GB VRAM (L4 24GB or A100 recommended), got {vram_gb:.1f} GB"
+if not bf16_ok:
+    print("WARNING: this GPU lacks native bf16 (e.g. T4); switch precision to fp16 in curriculum configs or use L4/A100.")
 
 from google.colab import drive
 drive.mount("/content/drive")
