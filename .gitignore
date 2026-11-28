@@ -5,6 +5,9 @@ dataset/*.wav
 dataset/*.flac
 dataset/*.txt
 dataset/mapping.csv
+*.tar
+*.tar.gz
+*.tgz
 data/
 work/
 README.md
