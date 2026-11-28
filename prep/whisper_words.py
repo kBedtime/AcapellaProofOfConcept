@@ -36,11 +36,16 @@ def main():
     ap.add_argument("--ids", nargs="*")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--model", default=MODEL)
-    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--batch-size", type=int, default=None,
+                    help="chunks per batch (default: auto from VRAM: 2 on <=24 GB, 8 on >=40 GB)")
     args = ap.parse_args()
 
     if not torch.cuda.is_available():
-        sys.exit("whisper_words.py needs a CUDA GPU (it runs Whisper large). Run it on the A100.")
+        sys.exit("whisper_words.py needs a CUDA GPU (it runs Whisper large).")
+
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+    batch_size = args.batch_size if args.batch_size is not None else (8 if vram_gb >= 32 else 2)
+    print(f"Whisper {args.model} | VRAM={vram_gb:.1f} GB | batch_size={batch_size}", flush=True)
 
     from transformers import pipeline
     pipe = pipeline("automatic-speech-recognition", model=args.model,
@@ -55,9 +60,10 @@ def main():
             continue
         x, sr = sf.read(song["audio"], dtype="float32", always_2d=True)
         wav = AF.resample(torch.from_numpy(x.mean(1)), sr, 16000).numpy()
-        out = pipe({"raw": wav, "sampling_rate": 16000}, chunk_length_s=30,
-                   batch_size=args.batch_size, return_timestamps="word",
-                   generate_kwargs={"language": "en", "task": "transcribe"})
+        with torch.inference_mode():
+            out = pipe({"raw": wav, "sampling_rate": 16000}, chunk_length_s=30,
+                       batch_size=batch_size, return_timestamps="word",
+                       generate_kwargs={"language": "en", "task": "transcribe"})
         words = []
         for c in out["chunks"]:
             s, e = c["timestamp"]
@@ -66,7 +72,9 @@ def main():
             words.append({"text": c["text"].strip(), "start": round(float(s), 3),
                           "end": round(float(e if e is not None else s), 3)})
         dst.write_text(json.dumps(words, indent=0))
-        print(f"{song['id']}: {len(words)} words")
+        print(f"{song['id']}: {len(words)} words", flush=True)
+        del out
+        torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
