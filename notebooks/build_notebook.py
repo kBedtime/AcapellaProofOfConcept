@@ -21,64 +21,89 @@ md("""
 Runs everything that's too heavy for the Mac: Whisper-anchored alignment, aggressiveness scoring, splitting into length tiers, ACE-Step 1.5 setup, curriculum training of **both** the DiT adapter (LoKr + DoRA on attention + MLP/FFN for vocal timbre & clean studio fidelity) and the **5Hz LM adapter** (LoRA + DoRA on attention + MLP/FFN for cadence, flow, phrasing & `[Aggressive x]` dynamics), and generation.
 
 **Before you start**
-1. Either upload `AcapellaProofOfConcept` to Google Drive (`MyDrive/AcapellaProofOfConcept`) **or** open this notebook directly and upload your `dataset.tar` in **Section 1b** (you can pack it on your Mac with `COPYFILE_DISABLE=1 tar -cf dataset.tar dataset`).
+1. Open this notebook directly in Colab from GitHub (**File → Open notebook → GitHub → check "Include private repos" → `kBedtime/AcapellaProofOfConcept` → `notebooks/acapella_a100.ipynb`**).
 2. Runtime → Change runtime type → **A100 GPU**.
-3. Run the cells top to bottom. Every step is safe to re-run: finished work (and your uploaded `dataset.tar`) is cached on Drive and skipped.
+3. Pack your dataset on your Mac once (`COPYFILE_DISABLE=1 tar -cf dataset.tar dataset`), then run the cells top to bottom: **Section 1a** clones the repo (using Colab Secret `GITHUB_TOKEN` or a one-time token prompt if private), and **Section 1b** lets you upload `dataset.tar` (cached on Drive so reconnects skip re-uploading).
 
 **Credits:** an A100 runtime uses compute units every hour it's connected, even while idle. Check the rate Colab shows for your plan. Disconnect the runtime (Runtime → Disconnect and delete runtime) whenever you're not running a cell. Rough time per step is noted in each heading.
 """)
 
 md("## 0. Settings")
 code(r'''
-DRIVE_PROJECT = "/content/drive/MyDrive/AcapellaProofOfConcept"  # optional: repo on Drive
-PROJECT_REPO  = "https://github.com/kBedtime/AcapellaProofOfConcept.git"  # used if DRIVE_PROJECT is absent
+PROJECT_REPO  = "https://github.com/kBedtime/AcapellaProofOfConcept.git"
 DATASET_TAR   = ""                                               # optional: path to dataset.tar on Drive; blank = upload in 1b
-RUN           = "/content/drive/MyDrive/acapella_run"            # checkpoints, logs, outputs (persist)
+RUN           = "/content/drive/MyDrive/acapella_run"            # checkpoints, logs, outputs (persist on Drive)
 ACE_REPO      = "https://github.com/ace-step/ACE-Step-1.5"       # or your fork's URL
 ACE_DIR       = "/content/ACE-Step-1.5"
-WORK          = "/content/acapella"                              # fast local copy of the repo
+WORK          = "/content/acapella"                              # local repo clone
 TENSORS       = "/content/tensors"                               # preprocessed DiT tiers (local disk)
 LM_CODES      = "/content/lm_codes"                              # extracted 5Hz audio codes (local disk)
 LM_MODEL      = "acestep-5Hz-lm-1.7B"                            # or "acestep-5Hz-lm-4B" / "acestep-5Hz-lm-0.6B"
 
 import os
-os.environ.update(DRIVE_PROJECT=DRIVE_PROJECT, PROJECT_REPO=PROJECT_REPO, DATASET_TAR=DATASET_TAR,
+os.environ.update(PROJECT_REPO=PROJECT_REPO, DATASET_TAR=DATASET_TAR,
                   RUN=RUN, ACE_REPO=ACE_REPO, ACE_DIR=ACE_DIR,
                   WORK=WORK, TENSORS=TENSORS, LM_CODES=LM_CODES, LM_MODEL=LM_MODEL)
 ''')
 
-md("## 1. GPU, Drive, and dataset (1–2 min)")
+md("""
+## 1. GPU, Drive, clone repo, and upload dataset (1–2 min)
+
+**1a. Check A100, mount Drive, clone repo, and restore caches.**
+Tip: add a GitHub personal access token as a Colab Secret named `GITHUB_TOKEN` (🔑 key icon in the left sidebar) so private-repo cloning runs without prompting.
+""")
 code(r'''
 !nvidia-smi --query-gpu=name,memory.total --format=csv
-import subprocess
+import getpass, os, subprocess
+from pathlib import Path
+
 gpu = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True).stdout
 assert "A100" in gpu, f"expected an A100 runtime, got: {gpu!r}"
+
 from google.colab import drive
 drive.mount("/content/drive")
-''')
-code(r'''
-%%bash
-set -e
-mkdir -p "$WORK" "$RUN/cache" "$LM_CODES"
-if [ -d "$DRIVE_PROJECT/prep" ]; then
-  # Sync code from Drive (keep any locally extracted dataset/ if Drive doesn't have one)
-  if [ -d "$DRIVE_PROJECT/dataset" ]; then
-    rsync -a --delete --exclude data --exclude work --exclude .venv "$DRIVE_PROJECT/" "$WORK/"
-  else
-    rsync -a --delete --exclude data --exclude work --exclude .venv --exclude dataset "$DRIVE_PROJECT/" "$WORK/"
-  fi
-elif [ -d "$WORK/.git" ]; then
-  git -C "$WORK" pull --ff-only
-else
-  git clone "$PROJECT_REPO" "$WORK"
-fi
-# restore cached prep results (Whisper words, alignments, emissions, 5Hz LM codes) from earlier sessions
-mkdir -p "$WORK/work" "$WORK/dataset"
-for d in whisper align emissions; do
-  [ -d "$RUN/cache/$d" ] && rsync -a "$RUN/cache/$d/" "$WORK/work/$d/"
-done
-[ -d "$RUN/cache/lm_codes" ] && rsync -a "$RUN/cache/lm_codes/" "$LM_CODES/"
-ls "$WORK"
+
+def get_github_token() -> str:
+    try:
+        from google.colab import userdata
+        tok = userdata.get("GITHUB_TOKEN")
+        if tok:
+            return tok.strip()
+    except Exception:
+        pass
+    return getpass.getpass("GitHub token (needed to clone private repo): ").strip()
+
+def authed_url(url: str, token: str) -> str:
+    return url.replace("https://", f"https://x-access-token:{token}@", 1)
+
+work = Path(WORK)
+env_no_prompt = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+if (work / ".git").exists():
+    r = subprocess.run(["git", "-C", str(work), "pull", "--ff-only"], env=env_no_prompt)
+    if r.returncode != 0:
+        tok = get_github_token()
+        subprocess.run(["git", "-C", str(work), "pull", "--ff-only", authed_url(PROJECT_REPO, tok), "main"], check=True)
+else:
+    work.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["git", "clone", PROJECT_REPO, str(work)], env=env_no_prompt)
+    if r.returncode != 0:
+        tok = get_github_token()
+        subprocess.run(["git", "clone", authed_url(PROJECT_REPO, tok), str(work)], check=True)
+        # Strip token from .git/config so it is never stored on disk
+        subprocess.run(["git", "-C", str(work), "remote", "set-url", "origin", PROJECT_REPO], check=True)
+
+# Restore cached prep results (Whisper words, alignments, emissions, 5Hz LM codes) from Drive
+for d in ("whisper", "align", "emissions"):
+    src = Path(RUN) / "cache" / d
+    dst = work / "work" / d
+    dst.mkdir(parents=True, exist_ok=True)
+    if src.is_dir():
+        subprocess.run(["rsync", "-a", f"{src}/", f"{dst}/"], check=True)
+Path(LM_CODES).mkdir(parents=True, exist_ok=True)
+if (Path(RUN) / "cache" / "lm_codes").is_dir():
+    subprocess.run(["rsync", "-a", f"{RUN}/cache/lm_codes/", f"{LM_CODES}/"], check=True)
+(work / "dataset").mkdir(parents=True, exist_ok=True)
+print("Repo ready at", work, "| contents:", sorted(p.name for p in work.iterdir() if not p.name.startswith(".")))
 ''')
 
 md("""
