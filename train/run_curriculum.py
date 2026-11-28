@@ -88,8 +88,6 @@ def main():
     cfg = json.loads(args.config.read_text())
     ace = args.ace_dir.resolve()
     ckpt_dir = (args.checkpoint_dir or ace / "checkpoints").resolve()
-    base = ["uv", "run", "--project", str(ace), "python", "-m", "acestep.training_v2.cli.train_fixed", "--yes",
-            "--checkpoint-dir", str(ckpt_dir), "--model-variant", cfg["model_variant"]]
     save_every = cfg["save_every"]
     for st in cfg["stages"]:
         assert st["epochs"] % save_every == 0, f"{st['name']}: epochs must be a multiple of save_every"
@@ -97,9 +95,21 @@ def main():
     stages = cfg["stages"][:1] if args.smoke else cfg["stages"]
     output = ((args.output / "smoke") if args.smoke else args.output).resolve()
     tensors_root = args.tensors.resolve()
-    # ACE-Step's path_safety.safe_path() sets _SAFE_ROOT = realpath(cwd) at import time,
-    # so run from the common ancestor of ace_dir, tensors, and output (e.g. /content on Colab).
+    # ACE-Step's path_safety.safe_path() restricts dataset/output paths to _SAFE_ROOT
+    # (default cwd, which `uv run --project` resets to ace_dir). Invoke the venv python
+    # directly and call set_safe_root() with the common ancestor (e.g. /content on Colab).
     run_cwd = Path(os.path.commonpath([os.path.realpath(ace), os.path.realpath(tensors_root), os.path.realpath(output)]))
+    venv_py = ace / ".venv" / "bin" / "python"
+    py_cmd = [str(venv_py)] if venv_py.exists() else ["uv", "run", "--project", str(ace), "python"]
+    wrapper = (
+        "import sys; "
+        "from acestep.training.path_safety import set_safe_root; "
+        "set_safe_root(sys.argv.pop(1)); "
+        "from acestep.training_v2.cli.train_fixed import main; "
+        "sys.exit(main())"
+    )
+    base = py_cmd + ["-c", wrapper, str(run_cwd), "--yes",
+                     "--checkpoint-dir", str(ckpt_dir), "--model-variant", cfg["model_variant"]]
     run_env = {
         **os.environ,
         "MPLBACKEND": "Agg",
