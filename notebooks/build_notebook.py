@@ -21,16 +21,18 @@ md("""
 Runs everything that's too heavy for the Mac: Whisper-anchored alignment, aggressiveness scoring, splitting into length tiers, ACE-Step 1.5 setup, curriculum training of **both** the DiT adapter (LoKr + DoRA on attention + MLP/FFN for vocal timbre & clean studio fidelity) and the **5Hz LM adapter** (LoRA + DoRA on attention + MLP/FFN for cadence, flow, phrasing & `[Aggressive x]` dynamics), and generation.
 
 **Before you start**
-1. Upload the whole `AcapellaProofOfConcept` folder, including `dataset/`, to Google Drive as `MyDrive/AcapellaProofOfConcept`. You can skip `data/` and `work/`: they're rebuilt here.
+1. Either upload `AcapellaProofOfConcept` to Google Drive (`MyDrive/AcapellaProofOfConcept`) **or** open this notebook directly and upload your `dataset.tar` in **Section 1b** (you can pack it on your Mac with `COPYFILE_DISABLE=1 tar -cf dataset.tar dataset`).
 2. Runtime → Change runtime type → **A100 GPU**.
-3. Run the cells top to bottom. Every step is safe to re-run: finished work is cached on Drive and skipped.
+3. Run the cells top to bottom. Every step is safe to re-run: finished work (and your uploaded `dataset.tar`) is cached on Drive and skipped.
 
 **Credits:** an A100 runtime uses compute units every hour it's connected, even while idle. Check the rate Colab shows for your plan. Disconnect the runtime (Runtime → Disconnect and delete runtime) whenever you're not running a cell. Rough time per step is noted in each heading.
 """)
 
 md("## 0. Settings")
 code(r'''
-DRIVE_PROJECT = "/content/drive/MyDrive/AcapellaProofOfConcept"  # this repo + dataset/ on Drive
+DRIVE_PROJECT = "/content/drive/MyDrive/AcapellaProofOfConcept"  # optional: repo on Drive
+PROJECT_REPO  = "https://github.com/kBedtime/AcapellaProofOfConcept.git"  # used if DRIVE_PROJECT is absent
+DATASET_TAR   = ""                                               # optional: path to dataset.tar on Drive; blank = upload in 1b
 RUN           = "/content/drive/MyDrive/acapella_run"            # checkpoints, logs, outputs (persist)
 ACE_REPO      = "https://github.com/ace-step/ACE-Step-1.5"       # or your fork's URL
 ACE_DIR       = "/content/ACE-Step-1.5"
@@ -40,11 +42,12 @@ LM_CODES      = "/content/lm_codes"                              # extracted 5Hz
 LM_MODEL      = "acestep-5Hz-lm-1.7B"                            # or "acestep-5Hz-lm-4B" / "acestep-5Hz-lm-0.6B"
 
 import os
-os.environ.update(DRIVE_PROJECT=DRIVE_PROJECT, RUN=RUN, ACE_REPO=ACE_REPO, ACE_DIR=ACE_DIR,
+os.environ.update(DRIVE_PROJECT=DRIVE_PROJECT, PROJECT_REPO=PROJECT_REPO, DATASET_TAR=DATASET_TAR,
+                  RUN=RUN, ACE_REPO=ACE_REPO, ACE_DIR=ACE_DIR,
                   WORK=WORK, TENSORS=TENSORS, LM_CODES=LM_CODES, LM_MODEL=LM_MODEL)
 ''')
 
-md("## 1. GPU and Drive (1 min)")
+md("## 1. GPU, Drive, and dataset (1–2 min)")
 code(r'''
 !nvidia-smi --query-gpu=name,memory.total --format=csv
 import subprocess
@@ -56,16 +59,109 @@ drive.mount("/content/drive")
 code(r'''
 %%bash
 set -e
-test -d "$DRIVE_PROJECT/dataset" || { echo "dataset/ not found in $DRIVE_PROJECT"; exit 1; }
 mkdir -p "$WORK" "$RUN/cache" "$LM_CODES"
-rsync -a --delete --exclude data --exclude work --exclude .venv "$DRIVE_PROJECT/" "$WORK/"
+if [ -d "$DRIVE_PROJECT/prep" ]; then
+  # Sync code from Drive (keep any locally extracted dataset/ if Drive doesn't have one)
+  if [ -d "$DRIVE_PROJECT/dataset" ]; then
+    rsync -a --delete --exclude data --exclude work --exclude .venv "$DRIVE_PROJECT/" "$WORK/"
+  else
+    rsync -a --delete --exclude data --exclude work --exclude .venv --exclude dataset "$DRIVE_PROJECT/" "$WORK/"
+  fi
+elif [ -d "$WORK/.git" ]; then
+  git -C "$WORK" pull --ff-only
+else
+  git clone "$PROJECT_REPO" "$WORK"
+fi
 # restore cached prep results (Whisper words, alignments, emissions, 5Hz LM codes) from earlier sessions
-mkdir -p "$WORK/work"
+mkdir -p "$WORK/work" "$WORK/dataset"
 for d in whisper align emissions; do
   [ -d "$RUN/cache/$d" ] && rsync -a "$RUN/cache/$d/" "$WORK/work/$d/"
 done
 [ -d "$RUN/cache/lm_codes" ] && rsync -a "$RUN/cache/lm_codes/" "$LM_CODES/"
-ls "$WORK"; echo "songs: $(ls $WORK/dataset/*__*.* | wc -l)"
+ls "$WORK"
+''')
+
+md("""
+**1b. Upload dataset `.tar`** (supports `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`).
+
+- Skips automatically if `$WORK/dataset` already has your songs, or extracts from `DATASET_TAR` / `$RUN/cache/dataset.tar*` on Drive if cached from an earlier session.
+- Otherwise opens a file upload button so you can upload your `dataset.tar` directly.
+- Handles both `dataset/001__clean.mp3` and flat `001__clean.mp3` layouts, skips macOS `._*` junk files, and caches the tar to Drive (`CACHE_TAR_ON_DRIVE = True`) so reconnects don't require re-uploading.
+""")
+code(r'''
+import glob, os, shutil, tarfile
+from pathlib import Path
+
+CACHE_TAR_ON_DRIVE = True  # save uploaded tar to $RUN/cache/ so reconnects skip re-uploading
+FORCE_UPLOAD = False       # set True to replace an existing dataset
+
+ds_dir = Path(WORK) / "dataset"
+ds_dir.mkdir(parents=True, exist_ok=True)
+cache_dir = Path(RUN) / "cache"
+cache_dir.mkdir(parents=True, exist_ok=True)
+
+def list_songs(d: Path):
+    return sorted(p for p in d.iterdir()
+                  if p.is_file() and "__" in p.stem and not p.name.startswith("._")
+                  and p.suffix.lower() in (".mp3", ".wav", ".flac", ".m4a", ".ogg"))
+
+def extract_dataset_tar(tar_path: Path, dst: Path):
+    # Clean previous audio/txt files before extracting
+    for old in dst.iterdir():
+        if old.is_file():
+            old.unlink()
+    extracted = 0
+    with tarfile.open(tar_path, "r:*") as tf:
+        for m in tf.getmembers():
+            if not m.isfile():
+                continue
+            parts = [p for p in Path(m.name).parts if p not in ("", ".", "..")]
+            if not parts or any(p == "__MACOSX" or p.startswith("._") for p in parts):
+                continue
+            # Flatten leading folder (e.g. dataset/001__clean.mp3 -> 001__clean.mp3)
+            out_name = parts[-1]
+            if out_name.startswith("."):
+                continue
+            with tf.extractfile(m) as src, open(dst / out_name, "wb") as out:
+                shutil.copyfileobj(src, out)
+            extracted += 1
+    print(f"Extracted {extracted} files from {tar_path.name} -> {dst}")
+
+existing = list_songs(ds_dir)
+if existing and not FORCE_UPLOAD:
+    print(f"dataset/ already ready ({len(existing)} songs); set FORCE_UPLOAD = True to re-upload.")
+else:
+    tar_src = Path(DATASET_TAR) if DATASET_TAR and Path(DATASET_TAR).is_file() else None
+    if tar_src is None and not FORCE_UPLOAD:
+        cached = sorted(p for p in cache_dir.glob("dataset.tar*") if p.is_file()) + sorted(
+            p for p in cache_dir.glob("*.tgz") if p.is_file()
+        )
+        if cached:
+            tar_src = cached[0]
+            print(f"Found cached dataset archive on Drive: {tar_src}")
+
+    if tar_src is None:
+        from google.colab import files
+        print("Select your dataset.tar (or .tar.gz / .tgz) to upload...")
+        uploaded = files.upload()
+        assert uploaded, "No file uploaded."
+        fname = next(iter(uploaded.keys()))
+        tar_src = Path(fname).resolve()
+        if CACHE_TAR_ON_DRIVE:
+            cached_dst = cache_dir / (fname if fname.startswith("dataset.") else f"dataset{''.join(tar_src.suffixes) or '.tar'}")
+            shutil.copy2(tar_src, cached_dst)
+            print(f"Cached archive on Drive: {cached_dst}")
+
+    extract_dataset_tar(tar_src, ds_dir)
+    if tar_src.parent == Path("/content") and tar_src.exists():
+        tar_src.unlink()  # free local disk after extraction
+
+songs = list_songs(ds_dir)
+txts = sorted(p for p in ds_dir.glob("*.txt") if not p.name.startswith("._"))
+missing_txt = [s.name for s in songs if not (ds_dir / f"{s.stem.split('__')[0]}.txt").exists()]
+print(f"Ready: {len(songs)} audio files, {len(txts)} lyric .txt files in {ds_dir}")
+assert songs, f"No audio files (*__*.*) found in {ds_dir}!"
+assert not missing_txt, f"Missing matching .txt lyrics for: {missing_txt[:10]}"
 ''')
 
 md("""
