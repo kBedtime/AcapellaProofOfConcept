@@ -42,6 +42,8 @@ import sys
 import time
 from pathlib import Path
 
+os.environ["MPLBACKEND"] = "Agg"  # Colab exports matplotlib_inline which isn't in ACE-Step's uv venv
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LM_INSTRUCTION = "Generate audio semantic tokens based on the given conditions:"
 MAX_AUDIO_CODE = 63999

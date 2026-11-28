@@ -42,6 +42,8 @@ import sys
 import time
 from pathlib import Path
 
+os.environ["MPLBACKEND"] = "Agg"  # Colab exports matplotlib_inline which isn't in ACE-Step's uv venv
+
 CAPTION = "a cappella, solo male rap vocal, no instruments, no beat, clean studio recording"
 AGGR_RE = re.compile(r"^\[Aggressive -?\d(?:\.\d)?\]\s*")
 

@@ -24,8 +24,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
+
+os.environ["MPLBACKEND"] = "Agg"  # Colab exports matplotlib_inline which isn't in ACE-Step's uv venv
 
 MAX_AUDIO_CODE = 63999
 MAX_DURATION_S = 240.0
