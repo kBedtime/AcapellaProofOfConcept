@@ -43,6 +43,7 @@ import time
 from pathlib import Path
 
 os.environ["MPLBACKEND"] = "Agg"  # Colab exports matplotlib_inline which isn't in ACE-Step's uv venv
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LM_INSTRUCTION = "Generate audio semantic tokens based on the given conditions:"
