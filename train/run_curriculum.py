@@ -1,22 +1,28 @@
-"""Run the length curriculum with ACE-Step 1.5's Side-Step trainer (A100).
+"""Run the length curriculum with ACE-Step 1.5's Side-Step trainer (L4 / A100).
 
-For each stage in train/curriculum.json:
+For each stage in the curriculum JSON (default ``train/curriculum.json``):
   1. preprocess its tier into tensors once (marker file: <tensors>/<tier>/.done)
   2. train, resuming from the latest checkpoint, up to the stage's running
      epoch total
   3. copy the stage's final adapter to <output>/stages/<stage>/ for listening
+
+Also handles two ACE-Step Side-Step quirks transparently via the launcher wrapper:
+  - Calls ``acestep.training.path_safety.set_safe_root(<common_ancestor>)`` so
+    tensors on local disk and checkpoints on Drive are both accepted.
+  - When ``use_dora: true`` is set in the curriculum JSON with ``--adapter-type lora``,
+    enables PEFT DoRA (``use_dora=True``) on ``LoraConfig`` and patches Side-Step's
+    PEFT resume loader to use ``peft.set_peft_model_state_dict`` (Side-Step's raw
+    ``decoder.load_state_dict(..., strict=False)`` silently misses PEFT adapter keys
+    because saved safetensors strip the ``.default.`` adapter name segment).
 
 Safe to re-run after a disconnect: finished stages are skipped, and an
 unfinished one resumes from its latest checkpoint. Keep --output on Google
 Drive so checkpoints survive the runtime.
 
     python train/run_curriculum.py --ace-dir /content/ACE-Step-1.5 \\
-        --tiers data/tiers --tensors /content/tensors --output /content/drive/MyDrive/acapella_run
-
-    --stages s1_T1 s2_T2   run only these
-    --smoke                1-epoch run of stage 1 into <output>/smoke (checks the
-                           trainer accepts short clips and shows checkpoint names)
-    --dry-run              print commands only
+        --tiers data/tiers --tensors /content/tensors \\
+        --output /content/drive/MyDrive/acapella_run_v2 \\
+        --config train/curriculum_v2.json
 """
 from __future__ import annotations
 
@@ -33,6 +39,96 @@ os.environ["MPLBACKEND"] = "Agg"  # Colab exports matplotlib_inline which isn't 
 
 ROOT = Path(__file__).resolve().parent.parent
 CKPT_RE = re.compile(r"^epoch_(\d+)")
+
+# Inline launcher executed inside ACE-Step's venv python:
+#   argv[1] = safe_root path
+#   argv[2] = "1" to enable PEFT DoRA (use_dora=True) on LoraConfig, else "0"
+#   argv[3:] = train_fixed CLI args
+SIDESTEP_WRAPPER = r"""
+import os, sys
+safe_root = sys.argv.pop(1)
+enable_dora = sys.argv.pop(1) == "1"
+
+from acestep.training.path_safety import set_safe_root
+set_safe_root(safe_root)
+
+if enable_dora:
+    import peft
+    import acestep.training.lora_injection as _li
+    _OrigLoraConfig = _li.LoraConfig
+    def _DoRALoraConfig(*args, **kwargs):
+        kwargs.setdefault("use_dora", True)
+        return _OrigLoraConfig(*args, **kwargs)
+    _li.LoraConfig = _DoRALoraConfig
+    print("[curriculum] Enabled PEFT DoRA (use_dora=True) on DiT LoraConfig", flush=True)
+
+# Fix Side-Step's PEFT resume bug: adapter_model.safetensors strips `.default.` from keys,
+# so decoder.load_state_dict(sd, strict=False) silently drops all PEFT weights on resume.
+# Patch resume_checkpoint so PEFT checkpoints load via peft.set_peft_model_state_dict().
+import acestep.training_v2.trainer_helpers as _th
+import acestep.training_v2.trainer_fixed as _tf
+_orig_resume = _th.resume_checkpoint
+
+def _fixed_resume_checkpoint(trainer, resume_path, optimizer, scheduler):
+    from pathlib import Path
+    import torch
+    from safetensors.torch import load_file
+    from peft import PeftModel, set_peft_model_state_dict
+    from acestep.training.lora_checkpoint import load_training_checkpoint
+    from acestep.training_v2.ui import TrainingUpdate
+
+    ckpt_dir = Path(resume_path)
+    if ckpt_dir.is_file():
+        ckpt_dir = ckpt_dir.parent
+    if (ckpt_dir / "lokr_weights.safetensors").exists() or trainer.adapter_type == "lokr":
+        return (yield from _orig_resume(trainer, resume_path, optimizer, scheduler))
+
+    module = trainer.module
+    ckpt_info = load_training_checkpoint(
+        str(ckpt_dir), optimizer=optimizer, scheduler=scheduler, device=module.device
+    )
+    aw_path = None
+    if ckpt_info.get("adapter_path"):
+        for fname in ("adapter_model.safetensors", "adapter_model.bin"):
+            cand = os.path.join(ckpt_info["adapter_path"], fname)
+            if os.path.exists(cand):
+                aw_path = cand
+                break
+    if not aw_path:
+        yield TrainingUpdate(0, 0.0, f"[WARN] Adapter weights not found in {ckpt_dir}", kind="warn")
+        return None
+
+    sd = load_file(aw_path) if aw_path.endswith(".safetensors") else torch.load(
+        aw_path, map_location=module.device, weights_only=True
+    )
+    decoder = module.model.decoder
+    while hasattr(decoder, "_forward_module"):
+        decoder = decoder._forward_module
+    if isinstance(decoder, PeftModel):
+        incompat = set_peft_model_state_dict(decoder, sd)
+        missing_lora = [k for k in incompat.missing_keys if "lora_" in k]
+        if incompat.unexpected_keys or missing_lora:
+            raise RuntimeError(f"PEFT resume mismatch: unexpected={incompat.unexpected_keys[:5]}, missing_lora={missing_lora[:5]}")
+        print(f"[curriculum] Resumed PEFT adapter ({len(sd)} tensors) via set_peft_model_state_dict from {aw_path}", flush=True)
+    else:
+        decoder.load_state_dict(sd, strict=False)
+
+    start_epoch = ckpt_info["epoch"]
+    g_step = ckpt_info["global_step"]
+    parts = [f"[OK] Resumed PEFT from epoch {start_epoch}, step {g_step}"]
+    if ckpt_info.get("loaded_optimizer"):
+        parts.append("optimizer OK")
+    if ckpt_info.get("loaded_scheduler"):
+        parts.append("scheduler OK")
+    yield TrainingUpdate(0, 0.0, ", ".join(parts), kind="info")
+    return (start_epoch, g_step)
+
+_th.resume_checkpoint = _fixed_resume_checkpoint
+_tf.resume_checkpoint = _fixed_resume_checkpoint
+
+from acestep.training_v2.cli.train_fixed import main
+sys.exit(main())
+""".strip()
 
 
 def flags(d: dict) -> list[str]:
@@ -60,7 +156,8 @@ def latest_checkpoint(output: Path) -> tuple[int, Path | None]:
 
 
 def run(cmd: list[str], cwd: Path, log: Path, dry: bool, env: dict[str, str] | None = None) -> None:
-    print(f"\n$ (cd {cwd} && " + " ".join(cmd) + ")", flush=True)
+    printable = [("<wrapper>" if i > 0 and cmd[i - 1] == "-c" else x) for i, x in enumerate(cmd)]
+    print(f"\n$ (cd {cwd} && " + " ".join(printable) + ")", flush=True)
     if dry:
         return
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -95,24 +192,16 @@ def main():
     stages = cfg["stages"][:1] if args.smoke else cfg["stages"]
     output = ((args.output / "smoke") if args.smoke else args.output).resolve()
     tensors_root = args.tensors.resolve()
-    # ACE-Step's path_safety.safe_path() restricts dataset/output paths to _SAFE_ROOT
-    # (default cwd, which `uv run --project` resets to ace_dir). Invoke the venv python
-    # directly and call set_safe_root() with the common ancestor (e.g. /content on Colab).
     run_cwd = Path(os.path.commonpath([os.path.realpath(ace), os.path.realpath(tensors_root), os.path.realpath(output)]))
     venv_py = ace / ".venv" / "bin" / "python"
     py_cmd = [str(venv_py)] if venv_py.exists() else ["uv", "run", "--project", str(ace), "python"]
-    wrapper = (
-        "import sys; "
-        "from acestep.training.path_safety import set_safe_root; "
-        "set_safe_root(sys.argv.pop(1)); "
-        "from acestep.training_v2.cli.train_fixed import main; "
-        "sys.exit(main())"
-    )
-    base = py_cmd + ["-c", wrapper, str(run_cwd), "--yes",
+    use_dora = "1" if cfg.get("use_dora", False) else "0"
+    base = py_cmd + ["-c", SIDESTEP_WRAPPER, str(run_cwd), use_dora, "--yes",
                      "--checkpoint-dir", str(ckpt_dir), "--model-variant", cfg["model_variant"]]
     run_env = {
         **os.environ,
         "MPLBACKEND": "Agg",
+        "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
         "PYTHONPATH": str(ace) + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""),
     }
     total = 0

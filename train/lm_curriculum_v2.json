@@ -1,0 +1,42 @@
+{
+  "_doc": "v2 5Hz LM curriculum: high-rank PEFT DoRA (r=64, alpha=128, attention + MLP/FFN) on ONLY stage 1 (T1_5-10s, 2 epochs) then stage 5 (T5_full, 20 epochs). Total 22 epochs (~238 steps, ~12-15 min on L4). Stronger LR (2e-4) and balanced T5 budget so the LM learns full-song flow, cadence, and [Aggressive x] transitions. embed_tokens and lm_head stay frozen.",
+
+  "lm_model": "acestep-5Hz-lm-1.7B",
+
+  "stages": [
+    {"name": "s1_T1", "tier": "T1_5-10s", "epochs": 2},
+    {"name": "s5_T5", "tier": "T5_full",  "epochs": 20}
+  ],
+
+  "lora": {
+    "r": 64,
+    "lora_alpha": 128,
+    "lora_dropout": 0.05,
+    "use_dora": true,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ]
+  },
+
+  "train": {
+    "lr": 2e-4,
+    "weight_decay": 0.01,
+    "warmup_ratio": 0.05,
+    "min_lr_ratio": 0.1,
+    "grad_accum": 8,
+    "max_grad_norm": 1.0,
+    "cfg_dropout": 0.15,
+    "cot_full_prob": 0.5,
+    "max_seq_len": 3072,
+    "precision": "bf16",
+    "gradient_checkpointing": true,
+    "seed": 42,
+    "log_every": 10
+  }
+}

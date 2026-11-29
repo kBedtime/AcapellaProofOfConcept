@@ -1,0 +1,40 @@
+{
+  "_doc": "v2 DiT curriculum: plain high-rank PEFT DoRA (r=128, alpha=256, attention + MLP/FFN, ~177M trainable params / ~7.4%) on ONLY stage 1 (T1_5-10s, 5 epochs) then stage 5 (T5_full, 60 epochs). Total 65 epochs (~1,245 steps, ~45-60 min on L4). Reuses existing Drive caches; outputs to a fresh run dir (acapella_run_v2).",
+
+  "model_variant": "base",
+  "use_dora": true,
+  "save_every": 5,
+
+  "stages": [
+    {"name": "s1_T1", "tier": "T1_5-10s", "epochs": 5},
+    {"name": "s5_T5", "tier": "T5_full",  "epochs": 60}
+  ],
+
+  "train_args": {
+    "--adapter-type": "lora",
+    "--rank": 128,
+    "--alpha": 256,
+    "--dropout": 0.05,
+    "--target-modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ],
+    "--lr": 1.5e-4,
+    "--batch-size": 1,
+    "--gradient-accumulation": 4,
+    "--scheduler-type": "constant_with_warmup",
+    "--warmup-steps": 50,
+    "--cfg-ratio": 0.15,
+    "--shift": 1.0,
+    "--num-inference-steps": 50,
+    "--precision": "bf16",
+    "--gradient-checkpointing": true,
+    "--offload-encoder": true,
+    "--seed": 42
+  }
+}

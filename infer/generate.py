@@ -178,7 +178,8 @@ class Generator:
 
         if adapter:
             print(self.dit.add_lora(adapter))
-            print(self.dit.set_lora_scale(scale))
+            if abs(scale - 1.0) > 1e-6:
+                print(self.dit.set_lora_scale(scale))
             print(self.dit.get_lora_status())
 
         if self.thinking:
